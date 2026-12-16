@@ -1,0 +1,32 @@
+{
+  "name": "pumpfun-leaderboard-bot",
+  "version": "1.0.0",
+  "description": "Telegram leaderboard bot ranking GitHub developers by PumpFun social fee earnings",
+  "type": "module",
+  "engines": {
+    "node": "^22.20.0 || >=24.5.0"
+  },
+  "scripts": {
+    "dev": "node --env-file=.env --import tsx/esm src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^3.2.1",
+    "bs58": "^6.0.0",
+    "dotenv": "^18.0.10",
+    "grammy": "^1.48.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "stream-json@<=3.5.0": "^3.6.0",
+    "stream-json@<3.6.0": "^3.6.0",
+    "stream-json@<=3.4.0": "^3.6.0",
+    "uuid@<11.1.1": "^11.1.1"
+  }
+}

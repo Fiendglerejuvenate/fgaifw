@@ -1,0 +1,83 @@
+{
+  "name": "pumpfun-claims-bot",
+  "version": "2.0.0",
+  "mcpName": "io.github.nirholas/pumpfun-claims-bot",
+  "description": "Pump.fun MCP server and Telegram channel bot for Solana: token info, holders, trades, bundles, creator profiles and GitHub social fee claims for AI assistants.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "nirholas",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nirholas/pumpfun-claims-bot.git"
+  },
+  "homepage": "https://nirholas.github.io/pumpfun-claims-bot/",
+  "bugs": {
+    "url": "https://github.com/nirholas/pumpfun-claims-bot/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "pumpfun",
+    "pump-fun",
+    "solana",
+    "telegram",
+    "telegram-bot",
+    "claims",
+    "social-fee",
+    "github",
+    "on-chain",
+    "graduation",
+    "monitoring",
+    "claude",
+    "cursor"
+  ],
+  "bin": {
+    "pumpfun-claims-bot": "dist/mcp-stdio.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^22.20.0 || >=24.5.0"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "mcp": "node dist/mcp-stdio.js",
+    "mcp:dev": "tsx src/mcp-stdio.ts",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@solana/web3.js": "^3.2.1",
+    "bs58": "^6.0.0",
+    "dotenv": "^18.0.10",
+    "grammy": "^1.48.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.12",
+    "eslint": "^10.17.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "stream-json@<=3.5.0": "^3.6.0",
+    "stream-json@<3.6.0": "^3.6.0",
+    "stream-json@<=3.4.0": "^3.6.0",
+    "uuid@<11.1.1": "^11.1.1"
+  }
+}

@@ -1,0 +1,38 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# ── Build stage ────────────────────────────────────────────────────────────────
+FROM node:25-alpine AS build
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY tsconfig.json tsconfig.build.json ./
+COPY src/ src/
+RUN npm run build
+
+# ── Production stage ──────────────────────────────────────────────────────────
+FROM node:25-alpine
+
+LABEL org.opencontainers.image.title="PumpFun Channel Feed Bot"
+LABEL org.opencontainers.image.description="Read-only Telegram channel feed for PumpFun activity"
+
+WORKDIR /app
+
+RUN addgroup -S bot && adduser -S bot -G bot
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+COPY --from=build /app/dist dist/
+
+# Writable data directory for persisted claim tracker
+RUN mkdir -p /app/data && chown bot:bot /app/data
+ENV DATA_DIR=/app/data
+
+USER bot
+
+EXPOSE 3000
+
+CMD ["node", "--enable-source-maps", "--max-old-space-size=1024", "dist/index.js"]
+

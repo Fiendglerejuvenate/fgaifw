@@ -1,0 +1,902 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * PumpFun Channel Bot — Formatters
+ *
+ * Claim feed cards: GitHub social fee PDA + other event feeds.
+ * Every data point on its own line, clean emoji prefix.
+ */
+
+import type { GitHubRepoInfo, GitHubUserInfo } from './github-client.js';
+import type { CreatorProfile, TokenInfo, TokenTradeInfo, HolderDetails, DevWalletInfo, PoolLiquidityInfo, BundleInfo, SameNameToken } from './pump-client.js';
+import type { FeeClaimEvent, GraduationEvent } from './types.js';
+import { QUOTE_MINT_INFO } from './types.js';
+import type { XProfile } from './x-client.js';
+import { getInfluencerTier, formatFollowerCount, influencerLabel, isXCommunityUrl, parseXHandle } from './x-client.js';
+import { scoreCredibility, TIER_META, type CredibilityResult } from './credibility.js';
+import { esc, link, safeHref } from './telegram-html.js';
+import type { DevReputation } from './dev-reputation.js';
+
+// ============================================================================
+// GitHub Social Fee Claim Card
+// ============================================================================
+
+export interface ClaimFeedContext {
+    event: FeeClaimEvent;
+    solUsdPrice: number;
+    githubUser: GitHubUserInfo | null;
+    xProfile: XProfile | null;
+    tokenInfo?: TokenInfo | null;
+    /** Referral codes for the trade links (AXIOM_REF, GMGN_REF, PADRE_REF); links carry none when absent. */
+    affiliates?: { axiom: string; gmgn: string; padre: string };
+    /** True when this GitHub user is claiming for the very first time. */
+    isFirstClaim?: boolean;
+    /** True when the claim instruction was called but no event was emitted (fake/scam claim). */
+    isFake?: boolean;
+    /** Sequential claim number tracked by the bot (persisted across restarts). */
+    claimNumber?: number;
+    /** Lifetime total SOL claimed from this PDA (from on-chain event data). */
+    lifetimeClaimedSol?: number;
+    /** GitHub repo info fetched from token's GitHub URLs. */
+    repoInfo?: GitHubRepoInfo | null;
+    /** Token creator profile from PumpFun API. */
+    creatorProfile?: CreatorProfile | null;
+    /** Top holders + concentration data. */
+    holders?: HolderDetails | null;
+    /** Recent trade activity. */
+    trades?: TokenTradeInfo | null;
+    /** Dev wallet SOL balance + token holdings. */
+    devWallet?: DevWalletInfo | null;
+    /** Pool liquidity from DexScreener. */
+    liquidity?: PoolLiquidityInfo | null;
+    /** Coordinated early-buy (bundle) detection. */
+    bundle?: BundleInfo | null;
+    /** Other tokens with the same name/symbol (copycat detection). */
+    sameNameTokens?: SameNameToken[] | null;
+    /** All tokens this user earns social fees from (resolved from PDA → multiple SharingConfigs). */
+    allLinkedTokens?: TokenInfo[] | null;
+    /** Mints of all coins this GitHub user has previously claimed fees from. */
+    claimedMints?: string[];
+    /** Precomputed credibility verdict (index.ts computes it once and records it). */
+    credibility?: CredibilityResult;
+    /** The dev's track record from prior tokens (null on first sighting). */
+    reputation?: DevReputation | null;
+}
+
+export type ClaimAttributionStatus = 'verified_repository' | 'verified_creator_wallet' | 'identity_mismatch' | 'unverified' | 'unresolved_pooled';
+
+export function classifyClaimAttribution(ctx: ClaimFeedContext): { status: ClaimAttributionStatus; headline: string; explanation: string } {
+    const candidateCount = ctx.allLinkedTokens?.length ?? ctx.event.allCandidateMints?.length ?? 0;
+    if (candidateCount > 1) return { status: 'unresolved_pooled', headline: 'UNRESOLVED POOLED GITHUB FEE WITHDRAWAL', explanation: `One shared fee account is linked to ${candidateCount} coins. This withdrawal cannot be assigned to one CA.` };
+    const claimer = ctx.githubUser?.login.toLowerCase();
+    const owner = ctx.tokenInfo?.githubUrls?.[0]?.replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '').split('/')[0]?.toLowerCase();
+    if (claimer && owner && owner !== claimer) return { status: 'identity_mismatch', headline: 'IDENTITY MISMATCH — GITHUB FEE WITHDRAWAL', explanation: `The claiming GitHub account is not the owner linked in token metadata (${owner}).` };
+    if (claimer && owner === claimer) return { status: 'verified_repository', headline: 'VERIFIED GITHUB FEE CLAIM', explanation: 'The claiming GitHub identity matches the repository owner linked in token metadata.' };
+    const recipient = ctx.event.recipientWallet ?? ctx.event.claimerWallet;
+    if (recipient && ctx.tokenInfo?.creator && recipient === ctx.tokenInfo.creator) return { status: 'verified_creator_wallet', headline: 'CREATOR-WALLET GITHUB FEE CLAIM', explanation: 'The claim recipient matches the token creator wallet. No repository-owner match was established.' };
+    return { status: 'unverified', headline: 'UNVERIFIED GITHUB FEE WITHDRAWAL', explanation: 'A real withdrawal occurred, but it does not prove this GitHub user created or endorses the coin.' };
+}
+
+/**
+ * GitHub Social Fee Claim card — rich Telegram HTML card with every
+ * data point on its own line, grouped into clear sections.
+ *
+ * Layout follows: Badge → CA → Token Info → Claim Stats → Claimed By →
+ * Transaction → Linked Dev → Repo Claimed → Token Market →
+ * Holder Intel → Trust Signals → Chart → Socials → Separator → Trade Links
+ */
+export function formatGitHubClaimFeed(ctx: ClaimFeedContext): { imageUrl: string | null; caption: string } {
+    const { event, solUsdPrice, githubUser, xProfile } = ctx;
+    const attribution = classifyClaimAttribution(ctx);
+    const tokenInfo = attribution.status === 'unresolved_pooled' ? null : ctx.tokenInfo;
+    const L: string[] = [];
+    const mint = event.tokenMint?.trim() || '';
+    const aff = ctx.affiliates;
+
+    // ━━ HEADER BADGE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    const statusEmoji = attribution.status.startsWith('verified') ? '✅' : attribution.status === 'identity_mismatch' ? '🚩' : '⚠️';
+    L.push(`${statusEmoji} <b>${attribution.headline}</b>`);
+    L.push(esc(attribution.explanation));
+    if (ctx.isFirstClaim) L.push('🆕 First-ever withdrawal observed for this GitHub fee account.');
+
+    // Influencer badge right after header
+    const tier = getInfluencerTier(
+        githubUser?.followers ?? 0,
+        xProfile?.followers ?? null,
+    );
+    if (tier) L.push(influencerLabel(tier));
+
+    // ━━ CREDIBILITY VERDICT + DEV TRACK RECORD ━━━━━━━━━━
+    // Deterministic, transparent 0-100 read on this claim, plus the dev's
+    // history across prior tokens — a clean-looking coin from a serial
+    // fee-farmer gets exposed here, and a proven builder gets credited.
+    const cred = ctx.credibility ?? scoreCredibility(ctx);
+    if (cred.factors.length > 0) {
+        const meta = TIER_META[cred.tier];
+        L.push(`${meta.emoji} <b>Credibility: ${cred.score}/100</b> · ${meta.label}`);
+        const pos = cred.factors.filter(f => f.delta > 0).slice(0, 4).map(f => esc(f.label));
+        const neg = cred.factors.filter(f => f.delta < 0).slice(0, 4).map(f => esc(f.label));
+        if (pos.length > 0) L.push(`   ↑ ${pos.join(' · ')}`);
+        if (neg.length > 0) L.push(`   ↓ ${neg.join(' · ')}`);
+    }
+    if (ctx.reputation) {
+        const rep = ctx.reputation;
+        const rm = TIER_META[rep.tier];
+        const plural = rep.priorTokens === 1 ? 'token' : 'tokens';
+        L.push(
+            `📊 <b>Dev track record</b>: ${rep.priorTokens} prior ${plural} · avg ${rm.emoji} ${rep.avgScore}/100 (${rm.label})`,
+        );
+    } else if (githubUser) {
+        L.push(`🆕 First token we’ve tracked from this dev.`);
+    }
+    L.push('');
+
+    // ━━ CA (CONTRACT ADDRESS) ━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (mint) {
+        L.push(`<code>${esc(mint)}</code>`);
+        L.push('');
+    }
+
+    // ━━ TOKEN INFO ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (tokenInfo) {
+        const ticker = tokenInfo.symbol ? `<b>$${esc(tokenInfo.symbol)}</b>` : '';
+        const name = tokenInfo.name ? esc(tokenInfo.name) : '';
+        L.push(`🐙 ${ticker}${ticker && name ? ' — ' : ''}${name}`);
+        if (tokenInfo.usdMarketCap > 0) {
+            L.push(`💰 MC: $${formatCompact(tokenInfo.usdMarketCap)}`);
+        } else if (tokenInfo.marketCapSol > 0) {
+            L.push(`💰 MC: ${tokenInfo.marketCapSol.toFixed(1)} SOL`);
+        }
+        if (tokenInfo.priceSol > 0) {
+            const priceUsd = solUsdPrice > 0 ? ` ($${formatPriceUsd(tokenInfo.priceSol * solUsdPrice)})` : '';
+            L.push(`💲 Price: ${formatPriceSol(tokenInfo.priceSol)} SOL${priceUsd}`);
+        }
+        if (tokenInfo.createdTimestamp > 0) {
+            L.push(`⏱ Created: ${timeAgo(tokenInfo.createdTimestamp)}`);
+        }
+        if (tokenInfo.complete) {
+            L.push('🎓 Status: Graduated (AMM)');
+            if (tokenInfo.pumpSwapPool) {
+                L.push(`🏊 Pool: <code>${esc(tokenInfo.pumpSwapPool)}</code>`);
+            }
+        } else if (tokenInfo.curveProgress > 0) {
+            const pct = Math.round(tokenInfo.curveProgress);
+            L.push(`📈 Status: Bonding curve (${pct > 0 ? `${pct}%` : '≤1%'})`);
+        } else {
+            L.push('📈 Status: Bonding curve');
+        }
+        if (tokenInfo.athMarketCap > 0) {
+            L.push(`🏆 ATH: $${formatCompact(tokenInfo.athMarketCap)}`);
+        }
+        if (ctx.liquidity) {
+            L.push(`💦 Liquidity: $${formatCompact(ctx.liquidity.liquidityUsd)}`);
+        }
+        if (tokenInfo.replyCount > 0) {
+            L.push(`💬 Replies: ${tokenInfo.replyCount}`);
+        }
+        if (tokenInfo.lastTradeTimestamp > 0) {
+            L.push(`🕐 Last trade: ${timeAgo(tokenInfo.lastTradeTimestamp)}`);
+        }
+        if (tokenInfo.kothTimestamp > 0) {
+            L.push(`👑 KotH: ${timeAgo(tokenInfo.kothTimestamp)}`);
+        }
+        L.push('');
+    }
+
+    // ━━ ALL LINKED COINS (multi-token PDA) ━━━━━━━━━━━━━━
+    if (ctx.allLinkedTokens && ctx.allLinkedTokens.length > 1) {
+        L.push(`🪙 <b>Candidate Coins (${ctx.allLinkedTokens.length}) — no primary CA selected</b>`);
+        for (const t of ctx.allLinkedTokens) {
+            const mc = t.usdMarketCap > 0 ? `$${formatCompact(t.usdMarketCap)}` : '?';
+            const status = t.complete ? '🎓' : '📈';
+            const shortMint = `${esc(t.mint.slice(0, 6))}…`;
+            L.push(`${status} ${link(pumpCoinUrl(t.mint), esc(t.symbol))} — ${mc} — ${shortMint}`);
+        }
+        L.push('');
+    }
+
+    // ━━ CLAIM STATS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push(`💸 <b>Claim Stats</b>`);
+    L.push(`Claim #${ctx.claimNumber ?? 1}`);
+    L.push(formatClaimAmount(event, solUsdPrice));
+    if (event.quoteMint && event.lifetimeClaimedLamports) {
+        L.push(`Lifetime claims: ${formatQuoteUnits(event.quoteMint, event.lifetimeClaimedLamports)}`);
+    } else if (ctx.lifetimeClaimedSol != null && ctx.lifetimeClaimedSol > 0) {
+        const ltUsd = solUsdPrice > 0 ? ` ($${(ctx.lifetimeClaimedSol * solUsdPrice).toFixed(2)})` : '';
+        L.push(`Lifetime claims: ${ctx.lifetimeClaimedSol.toFixed(4)} SOL${ltUsd}`);
+    }
+    L.push(`Type: ${esc(event.claimLabel)}`);
+    L.push('');
+
+    // ━━ COINS CLAIMED ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (ctx.claimedMints && ctx.claimedMints.length > 0) {
+        // Exclude the current mint from the "previously claimed" list
+        const previousMints = ctx.claimedMints.filter((m) => m !== mint);
+        const total = previousMints.length + 1; // +1 for current claim
+        L.push(`🪙 <b>Coins Claimed: ${total}</b>`);
+        if (mint) {
+            L.push(`${link(pumpCoinUrl(mint), `${esc(mint.slice(0, 6))}…`)} ◂ current`);
+        }
+        for (const m of previousMints.slice(0, 10)) {
+            L.push(link(pumpCoinUrl(m), `${esc(m.slice(0, 6))}…`));
+        }
+        if (previousMints.length > 10) {
+            L.push(`… and ${previousMints.length - 10} more`);
+        }
+        L.push('');
+    }
+
+    // ━━ CLAIMED BY ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push(`👛 <b>Claimed By</b>`);
+    const recipient = event.recipientWallet ?? event.claimerWallet;
+    if (recipient) {
+        L.push(`<code>${esc(shortAddr(recipient))}</code>`);
+        L.push(`🔗 ${link(pumpProfileUrl(recipient), `pump.fun/profile/${esc(shortAddr(recipient))}`)}`);
+    }
+    L.push('');
+
+    // ━━ TRANSACTION ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (event.txSignature) {
+        L.push(`🔎 <b>Transaction</b>`);
+        L.push(link(solscanTxUrl(event.txSignature), `solscan.io/tx/${esc(event.txSignature.slice(0, 20))}…`));
+        L.push('');
+    }
+
+    // ━━ LINKED DEV (GITHUB) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push(`👨‍💻 <b>Claiming GitHub Identity</b>`);
+    if (githubUser) {
+        const nameTag = githubUser.name ? ` (${esc(githubUser.name)})` : '';
+        L.push(`${link(githubUser.htmlUrl, esc(githubUser.login))}${nameTag}`);
+        L.push(`📦 Repos: ${link(githubUser.htmlUrl ? `${githubUser.htmlUrl}?tab=repositories` : null, String(githubUser.publicRepos))}`);
+        if (githubUser.followers > 0) L.push(`👁 Followers: ${githubUser.followers}`);
+        if (githubUser.following > 0) L.push(`👥 Following: ${githubUser.following}`);
+        if (githubUser.createdAt) L.push(`📅 Account age: ${timeAgo(new Date(githubUser.createdAt).getTime() / 1000)}`);
+        if (githubUser.company) L.push(`🏢 Company: ${esc(githubUser.company)}`);
+        if (githubUser.location) L.push(`📍 Location: ${esc(githubUser.location)}`);
+        if (githubUser.hireable) L.push(`💼 Hireable: Yes`);
+        if (githubUser.bio) {
+            const bio = githubUser.bio.length > 100 ? githubUser.bio.slice(0, 97) + '...' : githubUser.bio;
+            L.push(`<i>${esc(bio)}</i>`);
+        }
+        const blogHref = safeHref(githubUser.blog);
+        if (blogHref) {
+            const blogDisplay = blogHref.replace(/^https?:\/\//, '').replace(/\/+$/, '').slice(0, 40);
+            L.push(`🌐 ${link(blogHref, esc(blogDisplay))}`);
+        }
+        if (githubUser.twitterUsername) {
+            const handle = parseXHandle(githubUser.twitterUsername);
+            if (handle) {
+                L.push(`𝕏 <a href="https://x.com/${esc(handle)}">${esc(handle)}</a>`);
+                if (xProfile && xProfile.followers > 0) {
+                    L.push(`𝕏 Followers: ${formatFollowerCount(xProfile.followers)}`);
+                }
+            }
+        }
+    } else {
+        const ghId = event.githubUserId ?? 'unknown';
+        L.push(`GitHub ID: ${esc(ghId)}`);
+    }
+    L.push('');
+
+    // ━━ REPO CLAIMED ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (ctx.repoInfo) {
+        L.push(`📂 <b>Repository in Token Metadata</b>`);
+        L.push(link(ctx.repoInfo.htmlUrl, esc(ctx.repoInfo.fullName)));
+        if (ctx.repoInfo.description) {
+            const desc = ctx.repoInfo.description.length > 100 ? ctx.repoInfo.description.slice(0, 97) + '...' : ctx.repoInfo.description;
+            L.push(`<i>${esc(desc)}</i>`);
+        }
+        if (ctx.repoInfo.language) L.push(`🔤 Language: ${esc(ctx.repoInfo.language)}`);
+        if (ctx.repoInfo.stars > 0) L.push(`⭐ Stars: ${ctx.repoInfo.stars}`);
+        if (ctx.repoInfo.forks > 0) L.push(`🍴 Forks: ${ctx.repoInfo.forks}`);
+        if (ctx.repoInfo.openIssues > 0) L.push(`📋 Open issues: ${ctx.repoInfo.openIssues}`);
+        if (ctx.repoInfo.commitCount != null && ctx.repoInfo.commitCount > 0) L.push(`📝 Commits: ${ctx.repoInfo.commitCount}`);
+        if (ctx.repoInfo.lastPushAgo) L.push(`🕐 Last push: ${ctx.repoInfo.lastPushAgo}`);
+        if (ctx.repoInfo.createdAt) L.push(`📅 Repo created: ${timeAgo(new Date(ctx.repoInfo.createdAt).getTime() / 1000)}`);
+        if (ctx.repoInfo.defaultBranch && ctx.repoInfo.defaultBranch !== 'main') L.push(`🌿 Branch: ${esc(ctx.repoInfo.defaultBranch)}`);
+        if (ctx.repoInfo.topics.length > 0) L.push(`🏷 Topics: ${ctx.repoInfo.topics.map(t => esc(t)).join(', ')}`);
+        if (ctx.repoInfo.isFork) L.push('⚠️ This is a fork');
+        L.push('');
+    } else if (tokenInfo?.githubUrls?.length) {
+        const repoUrl = tokenInfo.githubUrls[0]!;
+        const repoPath = repoUrl.replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
+        const isRepoUrl = repoPath.includes('/');
+        L.push(`📂 <b>${isRepoUrl ? 'Repository in Token Metadata' : 'GitHub Link in Token Metadata'}</b>`);
+        L.push(link(repoUrl, esc(repoPath)));
+        if (!isRepoUrl) L.push(`<i>Profile linked — no specific repo</i>`);
+        L.push('');
+    }
+
+    // ━━ TOKEN CREATOR (PUMP PROFILE) ━━━━━━━━━━━━━━━━━━━━
+    if (ctx.creatorProfile) {
+        const cp = ctx.creatorProfile;
+        L.push(`🧑‍💻 <b>Token Creator</b>`);
+        const creatorLink = link(pumpProfileUrl(cp.wallet), esc(shortAddr(cp.wallet)));
+        const uname = cp.username ? ` @${esc(cp.username)}` : '';
+        L.push(`${creatorLink}${uname}`);
+        if (cp.totalLaunches > 0) L.push(`🚀 Launches: ${cp.totalLaunches}`);
+        const graduated = cp.recentCoins.filter(c => c.complete).length;
+        if (graduated > 0) L.push(`🎓 Graduated: ${graduated}`);
+        if (cp.scamEstimate > 0) L.push(`⚠️ Rugs: ${cp.scamEstimate}`);
+        if (cp.followers > 0) L.push(`👁 Followers: ${formatCompact(cp.followers)}`);
+        // Recent coins
+        const coins = cp.recentCoins.slice(0, 5);
+        if (coins.length > 0) {
+            const tickers = coins.map(c => {
+                const g = c.complete ? '⭐' : '';
+                const mcap = c.usdMarketCap > 0 ? ` [${formatCompact(c.usdMarketCap)}]` : '';
+                return `${link(pumpCoinUrl(c.mint), esc(c.symbol))}${g}${mcap}`;
+            });
+            L.push(`🪙 ${tickers.join(' · ')}`);
+        }
+        L.push('');
+    }
+
+    // ━━ MARKET DATA ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    {
+        const parts: string[] = [];
+        if (ctx.trades) {
+            if (ctx.trades.recentVolumeSol > 0) {
+                const volStr = solUsdPrice > 0
+                    ? `$${formatCompact(ctx.trades.recentVolumeSol * solUsdPrice)}`
+                    : `${ctx.trades.recentVolumeSol.toFixed(1)} SOL`;
+                parts.push(`Vol: ${volStr}`);
+            }
+            if (ctx.trades.buyCount > 0 || ctx.trades.sellCount > 0) {
+                parts.push(`🅑 ${ctx.trades.buyCount}  Ⓢ ${ctx.trades.sellCount}`);
+            }
+            if (ctx.trades.recentTradeCount > 0) {
+                parts.push(`Trades: ${ctx.trades.recentTradeCount}`);
+            }
+        }
+        if (ctx.bundle && ctx.bundle.bundlePct > 0) {
+            parts.push(`📦 Bundle: ${ctx.bundle.bundlePct.toFixed(1)}% (${ctx.bundle.bundleWallets}w)`);
+        }
+        if (parts.length > 0) {
+            L.push(`📊 <b>Market</b>`);
+            for (const p of parts) L.push(p);
+            L.push('');
+        }
+    }
+
+    // ━━ HOLDER INTEL ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (ctx.holders && ctx.holders.totalHolders > 0) {
+        const hd = ctx.holders;
+        L.push(`👥 <b>Holders</b>`);
+        L.push(`🤝 Total: ${hd.totalHolders.toLocaleString()}`);
+        const nonPool = hd.topHolders.filter(h => !h.isPool);
+        if (nonPool.length > 0) {
+            const top5 = nonPool.slice(0, 5).map(h => h.pct.toFixed(1)).join('⋅');
+            const concStr = hd.top10Pct > 0 ? ` [top10: ${hd.top10Pct.toFixed(0)}%]` : '';
+            L.push(`📊 Top5: ${top5}${concStr}`);
+        }
+        if (ctx.devWallet && ctx.devWallet.tokenSupplyPct > 0.001) {
+            L.push(`🧑‍💻 Dev holds: ${ctx.devWallet.tokenSupplyPct.toFixed(1)}%`);
+        }
+        L.push('');
+    }
+
+
+
+    // ━━ TRUST SIGNALS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    {
+        const signals: string[] = [];
+
+        // ── Claim verification: does the token's GitHub URL match the claiming user? ──
+        if (githubUser && tokenInfo) {
+            const claimerLogin = githubUser.login.toLowerCase();
+            const ghUrls = tokenInfo.githubUrls ?? [];
+            if (ghUrls.length > 0) {
+                // Extract owner from first GitHub URL (github.com/OWNER or github.com/OWNER/REPO)
+                const ownerMatch = ghUrls[0]!
+                    .replace(/^https?:\/\/github\.com\//, '')
+                    .replace(/\/+$/, '')
+                    .split('/')[0]?.toLowerCase();
+                if (ownerMatch === claimerLogin) {
+                    signals.push(`✅ Verified — token GitHub matches claimer`);
+                } else if (ownerMatch) {
+                    signals.push(`🚩 Mismatch — token GitHub is <b>${esc(ownerMatch)}</b>, claimer is <b>${esc(githubUser.login)}</b>`);
+                }
+            } else {
+                signals.push(`⚠️ Unverified — token has no GitHub link`);
+            }
+        }
+
+        // Copycat warning: higher-MC token with same name exists
+        if (ctx.sameNameTokens?.length && tokenInfo) {
+            const top = ctx.sameNameTokens[0]!;
+            if (top.usdMarketCap > tokenInfo.usdMarketCap * 5) {
+                signals.push(`🚩 Possible copycat — ${esc(top.symbol)} exists at $${formatCompact(top.usdMarketCap)}`);
+            }
+        }
+
+        const warnings: string[] = [];
+        if (githubUser?.createdAt) {
+            const accountAgeDays = (Date.now() - new Date(githubUser.createdAt).getTime()) / 86_400_000;
+            if (accountAgeDays < 30) {
+                warnings.push(`⚠️ New GitHub account (${Math.floor(accountAgeDays)}d old)`);
+            }
+        }
+        if (githubUser && githubUser.publicRepos === 0) {
+            warnings.push('⚠️ 0 public repos');
+        }
+        if (ctx.repoInfo?.isFork) {
+            warnings.push('⚠️ Claimed repo is a fork');
+        }
+        if (ctx.bundle && ctx.bundle.bundlePct >= 5) {
+            warnings.push(`📦 Bundled launch (${ctx.bundle.bundlePct.toFixed(1)}%)`);
+        }
+        if (ctx.creatorProfile && ctx.creatorProfile.scamEstimate >= 3) {
+            warnings.push(`⚠️ Creator has ${ctx.creatorProfile.scamEstimate} suspected rugs`);
+        }
+        if (ctx.holders && ctx.holders.top10Pct >= 50) {
+            warnings.push(`⚠️ Top10 hold ${ctx.holders.top10Pct.toFixed(0)}% of supply`);
+        }
+        if (tokenInfo?.isNsfw) warnings.push('🔞 NSFW');
+        if (tokenInfo?.isBanned) warnings.push('🚫 BANNED');
+        if (tokenInfo?.isCashbackEnabled) warnings.push('💸 Cashback enabled');
+        if (tokenInfo?.isHackathon) warnings.push('🏗 Hackathon token');
+
+        const all = [...signals, ...warnings];
+        if (all.length > 0) {
+            L.push(`⚡ <b>Signals</b>`);
+            for (const s of all) L.push(s);
+            L.push('');
+        }
+    }
+
+    // ━━ SAME-NAME TOKENS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (ctx.sameNameTokens && ctx.sameNameTokens.length > 0) {
+        const top = ctx.sameNameTokens[0]!;
+        if (tokenInfo && top.usdMarketCap > tokenInfo.usdMarketCap * 5) {
+            L.push(`🚩 <b>Same Name Tokens — possible copycat</b>`);
+            L.push(`This token: $${formatCompact(tokenInfo.usdMarketCap)}`);
+        } else {
+            L.push(`🔍 <b>Same Name Tokens</b>`);
+        }
+        for (const t of ctx.sameNameTokens) {
+            const mc = `$${formatCompact(t.usdMarketCap)}`;
+            const age = t.age ? ` ${t.age}` : '';
+            const shortMint = t.mint.length > 8 ? `${t.mint.slice(0, 6)}…` : t.mint;
+            L.push(`• ${link(t.url, esc(t.symbol))} ${mc} — ${esc(shortMint)}${esc(age)}`);
+        }
+        L.push('');
+    }
+
+    // ━━ CHART ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (mint) {
+        L.push(`📊 ${link(pumpCoinUrl(mint), `pump.fun/coin/${esc(mint.slice(0, 12))}…`)}`);
+    }
+
+    // ━━ SOCIALS (token's) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (tokenInfo?.twitter) {
+        const handle = parseXHandle(tokenInfo.twitter);
+        if (handle) {
+            L.push(`𝕏 <a href="https://x.com/${esc(handle)}">${esc(handle)}</a>`);
+        } else {
+            const twitterLink = link(tokenInfo.twitter, 'Twitter');
+            if (twitterLink !== 'Twitter') L.push(`𝕏 ${twitterLink}`);
+        }
+    }
+    if (tokenInfo?.telegram) {
+        const telegramLink = link(tokenInfo.telegram, 'Telegram');
+        if (telegramLink !== 'Telegram') L.push(`💬 ${telegramLink}`);
+    }
+    const websiteHref = safeHref(tokenInfo?.website);
+    if (websiteHref) {
+        const host = websiteHref.replace(/^https?:\/\//, '').replace(/\/+$/, '').slice(0, 30);
+        L.push(`🌐 ${link(websiteHref, esc(host))}`);
+    }
+    if (tokenInfo?.githubUrls?.length) {
+        const repoUrl = tokenInfo.githubUrls[0]!;
+        const repoPath = repoUrl.replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
+        L.push(`🌐 ${link(repoUrl, `github.com/${esc(repoPath)}`)}`);
+    }
+    L.push('');
+
+    // ━━ SEPARATOR ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push('━━━━━━━━━━━━━━━━');
+    L.push('');
+
+    // ━━ TRADE LINKS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    if (mint && (attribution.status === 'verified_repository' || attribution.status === 'verified_creator_wallet')) {
+        const ref = (code: string | undefined) => (code ? `?ref=${encodeURIComponent(code)}` : '');
+        const axiomUrl = `https://axiom.trade/t/${encodeURIComponent(mint)}${ref(aff?.axiom)}`;
+        const gmgnUrl  = `https://gmgn.ai/sol/token/${encodeURIComponent(mint)}${ref(aff?.gmgn)}`;
+        const padreUrl = aff?.padre ? `https://trade.padre.gg/rk/${encodeURIComponent(aff.padre)}` : 'https://trade.padre.gg/';
+        L.push(`💹 Trade`);
+        L.push(`${link(axiomUrl, 'Axiom')} | ${link(gmgnUrl, 'GMGN')} | ${link(padreUrl, 'Padre')}`);
+        L.push('');
+        L.push(`<code>${esc(mint)}</code>`);
+    }
+
+    // ━━ TLDR ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push('');
+    L.push('━━━━━━━━━━━━━━━━');
+    L.push('<b>TLDR</b>');
+    if (tokenInfo) {
+        const ticker = tokenInfo.symbol ? `<b>$${esc(tokenInfo.symbol)}</b>` : '';
+        const name = tokenInfo.name ? esc(tokenInfo.name) : '';
+        L.push(`🐙 ${ticker}${ticker && name ? ' — ' : ''}${name}`);
+        if (tokenInfo.usdMarketCap > 0) {
+            L.push(`💰 MC: $${formatCompact(tokenInfo.usdMarketCap)}`);
+        } else if (tokenInfo.marketCapSol > 0) {
+            L.push(`💰 MC: ${tokenInfo.marketCapSol.toFixed(1)} SOL`);
+        }
+        if (tokenInfo.complete) {
+            L.push('🎓 Status: Graduated (AMM)');
+        } else if (tokenInfo.curveProgress > 0) {
+            const pct = Math.round(tokenInfo.curveProgress);
+            L.push(`📈 Status: Bonding curve (${pct > 0 ? `${pct}%` : '≤1%'})`);
+        }
+        if (tokenInfo.athMarketCap > 0) {
+            L.push(`🏆 ATH: $${formatCompact(tokenInfo.athMarketCap)}`);
+        }
+    }
+    L.push('');
+    if (githubUser) {
+        const nameTag = githubUser.name ? ` (${esc(githubUser.name)})` : '';
+        L.push(`👨‍💻 Linked Dev`);
+        L.push(`${esc(githubUser.login)}${nameTag}`);
+        if (githubUser.publicRepos > 0) L.push(`📦 Repos: ${githubUser.publicRepos}`);
+        if (githubUser.followers > 0) L.push(`👁 Followers: ${githubUser.followers}`);
+        if (githubUser.createdAt) L.push(`📅 Account age: ${timeAgo(new Date(githubUser.createdAt).getTime() / 1000)}`);
+        L.push('');
+    }
+    if (ctx.repoInfo) {
+        L.push(`📂 GitHub Linked`);
+        L.push(`${esc(ctx.repoInfo.fullName)}`);
+    } else if (tokenInfo?.githubUrls?.length) {
+        const repoUrl = tokenInfo.githubUrls[0]!;
+        const repoPath = repoUrl.replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
+        const isRepoUrl = repoPath.includes('/');
+        L.push(`📂 ${isRepoUrl ? 'Repo Linked' : 'GitHub Linked'}`);
+        L.push(`${esc(repoPath)}`);
+        if (!isRepoUrl) L.push(`<i>Profile linked — no specific repo</i>`);
+    }
+    L.push('');
+    if (mint) {
+        L.push(`CA: <code>${esc(mint)}</code>`);
+    }
+
+    // Token image takes priority; fall back to GitHub avatar
+    const imageUrl = safeHref(tokenInfo?.imageUri) ?? safeHref(githubUser?.avatarUrl);
+    return { imageUrl, caption: L.join('\n') };
+}
+
+
+// ============================================================================
+// Creator Fee Claim Card
+// ============================================================================
+
+export interface CreatorClaimContext {
+    event: FeeClaimEvent;
+    solUsdPrice: number;
+    creator: CreatorProfile | null;
+}
+
+/**
+ * Creator fee first-claim card — shows a creator collecting fees for the first time.
+ * Includes their PumpFun profile and recent launches.
+ */
+export function formatCreatorClaimFeed(ctx: CreatorClaimContext): { imageUrl: string | null; caption: string } {
+    const { event, solUsdPrice, creator } = ctx;
+    const L: string[] = [];
+
+    // ━━ HEADER ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push(`💰 <b>Creator Claimed Fees</b>`);
+
+    // ━━ AMOUNT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push('');
+    L.push(`🏦 <b>${formatClaimAmount(event, solUsdPrice)}</b>`);
+    L.push(`  ↳ ${esc(event.claimLabel)}`);
+
+    // ━━ CREATOR PROFILE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push('');
+    const wallet = event.claimerWallet;
+    const profileLink = link(pumpProfileUrl(wallet), esc(shortAddr(wallet)));
+    const uname = creator?.username ? ` @${esc(creator.username)}` : '';
+    L.push(`👤 ${profileLink}${uname}`);
+
+    if (creator) {
+        if (creator.totalLaunches > 0) L.push(`🚀 Launches: ${creator.totalLaunches}`);
+        const graduated = creator.recentCoins.filter((c) => c.complete).length;
+        if (graduated > 0) L.push(`🎓 Graduated: ${graduated}`);
+        if (creator.scamEstimate > 0) L.push(`⚠️ Rugs: ${creator.scamEstimate}`);
+        if (creator.followers > 0) L.push(`👁 Followers: ${formatCompact(creator.followers)}`);
+
+        // Show recent coins
+        const coins = creator.recentCoins.slice(0, 5);
+        if (coins.length > 0) {
+            const tickers = coins.map((c) => {
+                const g = c.complete ? '⭐' : '';
+                const mcap = c.usdMarketCap > 0 ? ` [${formatCompact(c.usdMarketCap)}]` : '';
+                return `${link(pumpCoinUrl(c.mint), esc(c.symbol))}${g}${mcap}`;
+            });
+            L.push(`🪙 ${tickers.join(' · ')}`);
+        }
+    }
+
+    // ━━ TX ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    L.push('');
+    if (event.txSignature) {
+        L.push(`🔍 ${link(solscanTxUrl(event.txSignature), 'TX')}`);
+    }
+    L.push(`🕐 ${formatTime(event.timestamp)}`);
+
+    const imageUrl = safeHref(creator?.profileImage);
+    return { imageUrl, caption: L.join('\n') };
+}
+
+
+// ============================================================================
+// Graduation
+// ============================================================================
+
+export interface GraduationEnrichment {
+    holders?: HolderDetails | null;
+    trades?: TokenTradeInfo | null;
+    devWallet?: DevWalletInfo | null;
+    xProfile?: XProfile | null;
+    liquidity?: PoolLiquidityInfo | null;
+    bundle?: BundleInfo | null;
+}
+
+export function formatGraduationFeed(
+    event: GraduationEvent,
+    token: TokenInfo | null,
+    creator: CreatorProfile | null,
+    solUsdPrice: number,
+    enrichment?: GraduationEnrichment,
+): { imageUrl: string | null; caption: string } {
+    const L: string[] = [];
+    const mint = event.mintAddress;
+    const coinName = token?.name ?? 'Unknown';
+    const coinTicker = token?.symbol ?? '???';
+
+    // ── Age to graduation ────────────────────────────────────────────────────
+    let speedEmoji = '';
+    let timeLabel = '';
+    if (token && token.createdTimestamp > 0 && event.timestamp > token.createdTimestamp) {
+        const seconds = event.timestamp - token.createdTimestamp;
+        const minutes = Math.floor(seconds / 60);
+        const hours = Math.floor(minutes / 60);
+        const days = Math.floor(hours / 24);
+        if (seconds < 30)       { speedEmoji = '⚡️⚡️⚡️'; timeLabel = `${seconds}s`; }
+        else if (seconds < 60)  { speedEmoji = '⚡️⚡️';   timeLabel = `${seconds}s`; }
+        else if (seconds < 120) { speedEmoji = '⚡️';     timeLabel = `${minutes}m`; }
+        else if (days > 3)      { speedEmoji = '💤';     timeLabel = `${days}d`; }
+        else if (hours > 0)     { timeLabel = `${hours}h${minutes % 60 > 0 ? `${minutes % 60}m` : ''}`; }
+        else                    { timeLabel = `${minutes}m`; }
+    }
+
+    // ── 🆕💊 Name — $TICKER ⚡️ [4m] ────────────────────────────────────────
+    const nameLink = link(pumpCoinUrl(mint), esc(coinName));
+    const speedStr = speedEmoji ? ` ${speedEmoji}` : '';
+    const ageStr   = timeLabel  ? ` [${timeLabel}]` : '';
+    L.push(`🆕💊 <b>${nameLink}</b> — $${esc(coinTicker)}${speedStr}${ageStr}`);
+
+    // ── Description subtitle (if any) ───────────────────────────────────────
+    if (token?.description) {
+        const desc = token.description.length > 80 ? token.description.slice(0, 77) + '...' : token.description;
+        L.push(esc(desc));
+    }
+
+    // ── 💎 MC: $69K ⇨ ATH: $420K ────────────────────────────────────────────
+    if (token && (token.usdMarketCap > 0 || token.marketCapSol > 0)) {
+        const mcStr = token.usdMarketCap > 0
+            ? `$${formatCompact(token.usdMarketCap)}`
+            : `~${token.marketCapSol.toFixed(1)} SOL`;
+        const athStr = token.athMarketCap > 0 && token.athMarketCap > token.usdMarketCap * 1.05
+            ? ` ⇨ $${formatCompact(token.athMarketCap)}`
+            : '';
+        const liqStr = enrichment?.liquidity
+            ? `  ⋅  💦 $${formatCompact(enrichment.liquidity.liquidityUsd)}`
+            : '';
+        L.push(`💎 MC: ${mcStr}${athStr}${liqStr}`);
+    }
+
+    // ── 📊 Vol: $7K ⋅ 🅑 105  Ⓢ 38 ─────────────────────────────────────────
+    {
+        const trades = enrichment?.trades;
+        const parts: string[] = [];
+        if (trades && trades.recentVolumeSol > 0) {
+            const volStr = solUsdPrice > 0
+                ? `$${formatCompact(trades.recentVolumeSol * solUsdPrice)}`
+                : `${trades.recentVolumeSol.toFixed(1)} SOL`;
+            parts.push(`Vol: ${volStr}`);
+        }
+        if (trades && (trades.buyCount > 0 || trades.sellCount > 0)) {
+            parts.push(`🅑 ${trades.buyCount}  Ⓢ ${trades.sellCount}`);
+        }
+        if (enrichment?.bundle && enrichment.bundle.bundlePct > 0) {
+            parts.push(`📦 ${enrichment.bundle.bundlePct.toFixed(1)}% (${enrichment.bundle.bundleWallets}w)`);
+        }
+        if (parts.length > 0) L.push(`📊 ${parts.join('  ⋅  ')}`);
+    }
+
+    L.push('');
+
+    // ── 👥 TH: 4.2⋅3.1⋅2.8⋅2.6⋅2.1 [18%] ──────────────────────────────────
+    const hd = enrichment?.holders;
+    if (hd && hd.totalHolders > 0) {
+        const nonPool = hd.topHolders.filter(h => !h.isPool);
+        const top5 = nonPool.slice(0, 5).map(h => h.pct.toFixed(1)).join('⋅');
+        const concStr = hd.top10Pct > 0 ? ` [${hd.top10Pct.toFixed(0)}%]` : '';
+        L.push(`👥 TH: ${top5}${concStr}`);
+
+        L.push(`🤝 Total: ${hd.totalHolders.toLocaleString()}`);
+
+        const subParts: string[] = [];
+        if (enrichment?.bundle && enrichment.bundle.bundlePct > 0) {
+            subParts.push(`📦 ${enrichment.bundle.bundlePct.toFixed(1)}%`);
+        }
+        if (enrichment?.devWallet && enrichment.devWallet.tokenSupplyPct > 0.001) {
+            subParts.push(`🧑‍💻 ${enrichment.devWallet.tokenSupplyPct.toFixed(1)}%`);
+        }
+        if (subParts.length > 0) L.push(`  ↳ ${subParts.join('  ⋅  ')}`);
+    }
+
+    // ── 👨‍💻 DEV ⋅ 0.42 SOL ── creator history ─────────────────────────────
+    {
+        const dw = enrichment?.devWallet;
+        const devParts: string[] = [];
+        if (creator && creator.totalLaunches > 0) {
+            const rugStr = creator.scamEstimate > 0 ? ` ⚠️ ${creator.scamEstimate}` : '';
+            devParts.push(`${creator.totalLaunches} launch${creator.totalLaunches !== 1 ? 'es' : ''}${rugStr}`);
+            const graduated = creator.recentCoins.filter(c => c.complete && c.usdMarketCap > 1000);
+            if (graduated.length > 0) {
+                const best = graduated.reduce((m, c) => c.usdMarketCap > m.usdMarketCap ? c : m, graduated[0]!);
+                const coinLink = link(pumpCoinUrl(best.mint), `$${esc(best.symbol)}`);
+                devParts.push(`best ${coinLink} $${formatCompact(best.usdMarketCap)}`);
+            }
+        }
+        if (dw) {
+            const solStr = dw.solBalance >= 1 ? dw.solBalance.toFixed(2) : dw.solBalance.toFixed(4);
+            const usdStr = solUsdPrice > 0 ? ` [$${(dw.solBalance * solUsdPrice).toFixed(0)}]` : '';
+            devParts.push(`${solStr} SOL${usdStr}`);
+        }
+        if (devParts.length > 0) L.push(`👨‍💻 ${devParts.join('  ⋅  ')}`);
+    }
+
+    // ── 𝕏 @handle [12K] ✅ ──────────────────────────────────────────────────
+    {
+        const handle = parseXHandle(token?.twitter) ?? enrichment?.xProfile?.username ?? null;
+        const xp = enrichment?.xProfile;
+        if (isXCommunityUrl(token?.twitter)) {
+            L.push(`𝕏 ${link(token?.twitter, 'Community')}`);
+        } else if (handle) {
+            const follStr = xp && xp.followers > 0 ? ` [${formatFollowerCount(xp.followers)}]` : '';
+            const verStr  = xp?.verified ? ' ✅' : '';
+            L.push(`𝕏 ${link(`https://x.com/${handle}`, `@${esc(handle)}`)}${follStr}${verStr}`);
+        }
+    }
+
+    // ── Other socials (website / telegram / github) ──────────────────────────
+    if (token) {
+        const sp: string[] = [];
+        for (const [url, icon] of [[token.website, '🌍'], [token.telegram, '✈️'], [token.githubUrls?.[0], '🐙']] as const) {
+            const socialLink = link(url, icon);
+            if (socialLink !== icon) sp.push(socialLink);
+        }
+        if (sp.length > 0) L.push(sp.join('  '));
+    }
+
+    // ── 💹 Chart: DEX⋅DEF  🧰 AXI⋅GMG⋅PDR⋅PHO ──────────────────────────────
+    const m = encodeURIComponent(mint);
+    L.push(
+        `💹 Chart: ${link(`https://dexscreener.com/solana/${m}`, 'DEX')}` +
+        `⋅${link(`https://www.defined.fi/sol/${m}`, 'DEF')}`,
+    );
+    L.push(
+        `🧰 ${link(`https://axiom.trade/t/${m}`, 'AXI')}` +
+        `⋅${link(`https://gmgn.ai/sol/token/${m}`, 'GMG')}` +
+        `⋅${link(`https://t.me/padre_bot?start=${m}`, 'PDR')}` +
+        `⋅${link(`https://photon-sol.tinyastro.io/en/lp/${m}`, 'PHO')}` +
+        `⋅${link(`https://bullx.io/terminal?chainId=1399811149&address=${m}`, 'BLX')}`,
+    );
+
+    L.push('');
+
+    // ── CA ───────────────────────────────────────────────────────────────────
+    L.push(`<code>${esc(mint)}</code>`);
+
+    // ── Footer ───────────────────────────────────────────────────────────────
+    L.push('');
+    const txLink = link(solscanTxUrl(event.txSignature), 'TX');
+    const pfLink = link(pumpCoinUrl(mint), 'pump.fun');
+    L.push(`🔗 ${txLink}  ·  ${pfLink}  ·  🕐 ${formatTime(event.timestamp)}`);
+
+    return {
+        imageUrl: safeHref(token?.imageUri),
+        caption: L.join('\n'),
+    };
+}
+
+// ============================================================================
+// Utilities
+// ============================================================================
+
+/**
+ * A claim amount in its own currency: "1.2345 SOL ($150.20)" for SOL payouts,
+ * "12.50 USDC" for a V2 payout in another quote mint.
+ */
+export function formatClaimAmount(
+    event: Pick<FeeClaimEvent, 'quoteMint' | 'amountSol' | 'amountLamports'>,
+    solUsdPrice: number,
+): string {
+    if (event.quoteMint) return formatQuoteUnits(event.quoteMint, event.amountLamports);
+    const usd = solUsdPrice > 0 ? ` ($${(event.amountSol * solUsdPrice).toFixed(2)})` : '';
+    return `${event.amountSol.toFixed(4)} SOL${usd}`;
+}
+
+/** Base units of a non-SOL quote mint, with its ticker when known. */
+export function formatQuoteUnits(quoteMint: string, baseUnits: number): string {
+    const info = QUOTE_MINT_INFO[quoteMint];
+    if (!info) return `${baseUnits} base units of ${shortAddr(quoteMint)}`;
+    return `${(baseUnits / 10 ** info.decimals).toFixed(2)} ${info.ticker}`;
+}
+
+function pumpCoinUrl(mint: string): string {
+    return `https://pump.fun/coin/${encodeURIComponent(mint)}`;
+}
+
+function pumpProfileUrl(wallet: string): string {
+    return `https://pump.fun/profile/${encodeURIComponent(wallet)}`;
+}
+
+function solscanTxUrl(signature: string): string {
+    return `https://solscan.io/tx/${encodeURIComponent(signature)}`;
+}
+
+export function shortAddr(addr: string): string {
+    if (!addr || addr.length <= 12) return addr || '???';
+    return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+}
+
+function formatTime(unixSeconds: number): string {
+    if (!unixSeconds || unixSeconds < 1_000_000) return 'unknown';
+    return new Date(unixSeconds * 1000)
+        .toISOString()
+        .replace('T', ' ')
+        .slice(0, 19) + ' UTC';
+}
+
+
+
+function timeAgo(unixSeconds: number): string {
+    const now = Math.floor(Date.now() / 1000);
+    const diff = now - unixSeconds;
+    if (diff < 0) return 'just now';
+    if (diff < 60) return `${diff}s ago`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
+    if (diff < 2592000) return `${Math.floor(diff / 604800)}w ago`;
+    if (diff < 31536000) return `${Math.floor(diff / 2592000)}mo ago`;
+    return `${Math.floor(diff / 31536000)}y ago`;
+}
+
+function formatCompact(n: number): string {
+    if (n >= 1) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return n.toFixed(2);
+}
+
+function formatPriceSol(price: number): string {
+    if (price >= 1) return price.toFixed(4);
+    if (price >= 0.001) return price.toFixed(6);
+    return price.toFixed(9);
+}
+
+function formatPriceUsd(price: number): string {
+    if (price >= 1) return price.toFixed(2);
+    if (price >= 0.01) return price.toFixed(4);
+    if (price >= 0.0001) return price.toFixed(6);
+    const str = price.toFixed(20);
+    const match = str.match(/^0\.(0+)/);
+    if (match) {
+        const zeros = match[1]!.length;
+        const sig = price.toFixed(zeros + 4).replace(/0+$/, '');
+        return sig;
+    }
+    return price.toFixed(8);
+}

@@ -1,0 +1,300 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * PumpFun Channel Bot — GitHub API Client
+ *
+ * Fetches repo metadata (stars, language, last commit, description)
+ * for GitHub URLs found in token descriptions.
+ */
+
+import { TtlCache } from './bounded.js';
+import { asRecord, bool, num, optStr, str, type JsonRecord } from './json-fields.js';
+import { log } from './logger.js';
+
+const GITHUB_API = 'https://api.github.com';
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN ?? '';
+
+// ============================================================================
+// Types
+// ============================================================================
+
+export interface GitHubRepoInfo {
+    /** Full repo name: owner/repo */
+    fullName: string;
+    description: string;
+    language: string | null;
+    stars: number;
+    forks: number;
+    openIssues: number;
+    /** ISO date of last push */
+    lastPush: string;
+    /** Time ago string for last push */
+    lastPushAgo: string;
+    /** ISO date of repo creation */
+    createdAt: string;
+    /** Default branch name */
+    defaultBranch: string;
+    /** Is it a fork? */
+    isFork: boolean;
+    /** Topics / tags */
+    topics: string[];
+    /** HTML URL for linking */
+    htmlUrl: string;
+    /** Owner avatar URL */
+    ownerAvatar: string;
+    /** Total commits on default branch (approximate — from contributor stats) */
+    commitCount: number | null;
+}
+
+export interface GitHubUserInfo {
+    /** GitHub login/username */
+    login: string;
+    /** Display name */
+    name: string | null;
+    /** Bio */
+    bio: string | null;
+    /** Profile URL */
+    htmlUrl: string;
+    /** Avatar URL */
+    avatarUrl: string;
+    /** Public repos count */
+    publicRepos: number;
+    /** Followers count */
+    followers: number;
+    /** Following count */
+    following: number;
+    /** Company */
+    company: string | null;
+    /** Location */
+    location: string | null;
+    /** Blog/website URL */
+    blog: string | null;
+    /** Twitter/X username */
+    twitterUsername: string | null;
+    /** Account creation date */
+    createdAt: string;
+    /** Is hireable? */
+    hireable: boolean;
+}
+
+// ============================================================================
+// Cache
+// ============================================================================
+
+const REPO_CACHE_TTL = 600_000; // 10 minutes
+const repoCache = new TtlCache<string, GitHubRepoInfo | null>(200, REPO_CACHE_TTL);
+const userCache = new TtlCache<string, GitHubUserInfo | null>(200, REPO_CACHE_TTL);
+
+// ============================================================================
+// URL Parsing
+// ============================================================================
+
+/**
+ * Extract owner/repo from a GitHub URL.
+ * Handles: https://github.com/owner/repo, https://github.com/owner/repo/tree/...
+ */
+export function parseGitHubRepo(url: string): { owner: string; repo: string } | null {
+    try {
+        const parsed = new URL(url);
+        if (parsed.hostname !== 'github.com') return null;
+        const parts = parsed.pathname.split('/').filter(Boolean);
+        if (parts.length < 2) return null;
+        return { owner: parts[0]!, repo: parts[1]! };
+    } catch {
+        return null;
+    }
+}
+
+// ============================================================================
+// API
+// ============================================================================
+
+function authHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (GITHUB_TOKEN) {
+        headers['Authorization'] = `Bearer ${GITHUB_TOKEN}`;
+    }
+    return headers;
+}
+
+/** Fetch GitHub repo metadata. Returns null if repo not found or API fails. */
+export async function fetchGitHubRepo(owner: string, repo: string): Promise<GitHubRepoInfo | null> {
+    const key = `${owner}/${repo}`.toLowerCase();
+    const cached = repoCache.get(key);
+    if (cached !== undefined) return cached;
+
+    try {
+        const resp = await fetch(`${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+            headers: authHeaders(),
+            signal: AbortSignal.timeout(8_000),
+        });
+
+        if (!resp.ok) {
+            if (resp.status === 404) {
+                repoCache.set(key, null, REPO_CACHE_TTL);
+                return null;
+            }
+            if (resp.status === 403 || resp.status === 429) {
+                log.warn('GitHub API rate limited (%d) for %s/%s', resp.status, owner, repo);
+                repoCache.set(key, null, 30_000); // short cooldown to avoid hammering
+                return null;
+            }
+            log.warn('GitHub API %d for %s/%s', resp.status, owner, repo);
+            return null;
+        }
+
+        const raw = asRecord(await resp.json());
+        const lastPush = str(raw.pushed_at);
+
+        const info: GitHubRepoInfo = {
+            fullName: str(raw.full_name, `${owner}/${repo}`),
+            description: str(raw.description),
+            language: optStr(raw.language) ?? null,
+            stars: num(raw.stargazers_count),
+            forks: num(raw.forks_count),
+            openIssues: num(raw.open_issues_count),
+            lastPush,
+            lastPushAgo: lastPush ? timeAgo(new Date(lastPush).getTime() / 1000) : 'unknown',
+            createdAt: str(raw.created_at),
+            defaultBranch: str(raw.default_branch, 'main'),
+            isFork: bool(raw.fork),
+            topics: Array.isArray(raw.topics) ? raw.topics.filter((t): t is string => typeof t === 'string').slice(0, 5) : [],
+            htmlUrl: str(raw.html_url, `https://github.com/${owner}/${repo}`),
+            ownerAvatar: str(asRecord(raw.owner).avatar_url),
+            commitCount: null,
+        };
+
+        repoCache.set(key, info, REPO_CACHE_TTL);
+        return info;
+    } catch (err) {
+        log.error('GitHub fetch failed for %s/%s: %s', owner, repo, err);
+        return null;
+    }
+}
+
+/**
+ * Fetch repo info for the first valid GitHub URL in a list.
+ * Returns null if no URLs are valid repos.
+ */
+export async function fetchRepoFromUrls(githubUrls: string[]): Promise<GitHubRepoInfo | null> {
+    for (const url of githubUrls.slice(0, 2)) {
+        const parsed = parseGitHubRepo(url);
+        if (!parsed) continue;
+        const info = await fetchGitHubRepo(parsed.owner, parsed.repo);
+        if (info) return info;
+    }
+    return null;
+}
+
+/** Fetch GitHub user profile. Returns null if user not found or API fails. */
+export async function fetchGitHubUser(username: string): Promise<GitHubUserInfo | null> {
+    if (!GITHUB_LOGIN_RE.test(username)) return null;
+    const key = username.toLowerCase();
+    const cached = userCache.get(key);
+    if (cached !== undefined) return cached;
+
+    try {
+        const resp = await fetch(`${GITHUB_API}/users/${encodeURIComponent(username)}`, {
+            headers: authHeaders(),
+            signal: AbortSignal.timeout(8_000),
+        });
+
+        if (!resp.ok) {
+            if (resp.status === 404) {
+                userCache.set(key, null, REPO_CACHE_TTL);
+                return null;
+            }
+            if (resp.status === 403 || resp.status === 429) {
+                log.warn('GitHub API rate limited (%d) for user %s', resp.status, username);
+                userCache.set(key, null, 30_000); // short cooldown to avoid hammering
+                return null;
+            }
+            log.warn('GitHub API %d for user %s', resp.status, username);
+            return null;
+        }
+
+        const info = parseUserResponse(asRecord(await resp.json()), username);
+
+        userCache.set(key, info, REPO_CACHE_TTL);
+        return info;
+    } catch (err) {
+        log.error('GitHub user fetch failed for %s: %s', username, err);
+        return null;
+    }
+}
+
+/** Parse a raw GitHub API user response into GitHubUserInfo. */
+function parseUserResponse(raw: JsonRecord, fallbackLogin = ''): GitHubUserInfo {
+    return {
+        login: str(raw.login, fallbackLogin),
+        name: optStr(raw.name) ?? null,
+        bio: optStr(raw.bio) ?? null,
+        htmlUrl: str(raw.html_url),
+        avatarUrl: str(raw.avatar_url),
+        publicRepos: num(raw.public_repos),
+        followers: num(raw.followers),
+        following: num(raw.following),
+        company: optStr(raw.company) ?? null,
+        location: optStr(raw.location) ?? null,
+        blog: optStr(raw.blog) ?? null,
+        twitterUsername: optStr(raw.twitter_username) ?? null,
+        createdAt: str(raw.created_at),
+        hireable: bool(raw.hireable),
+    };
+}
+
+/** GitHub numeric account ids, as carried by social fee claims. */
+const GITHUB_USER_ID_RE = /^[1-9]\d{0,11}$/;
+/** GitHub logins: alphanumerics and single inner hyphens, at most 39 characters. */
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+
+/** Fetch a GitHub user profile by numeric account id (GET /user/{account_id}). */
+export async function fetchGitHubUserById(userId: string): Promise<GitHubUserInfo | null> {
+    if (!GITHUB_USER_ID_RE.test(userId)) {
+        log.warn('GitHub: ignoring malformed user id %s', JSON.stringify(userId.slice(0, 40)));
+        return null;
+    }
+    const cacheKey = `id:${userId}`;
+    const cached = userCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    try {
+        const resp = await fetch(`${GITHUB_API}/user/${userId}`, {
+            headers: authHeaders(),
+            signal: AbortSignal.timeout(8_000),
+        });
+        if (!resp.ok) {
+            if (resp.status === 404) {
+                userCache.set(cacheKey, null, REPO_CACHE_TTL);
+            } else {
+                log.warn('GitHub API %d for user id %s', resp.status, userId);
+                userCache.set(cacheKey, null, 60_000);
+            }
+            return null;
+        }
+        const info = parseUserResponse(asRecord(await resp.json()));
+        userCache.set(cacheKey, info);
+        return info;
+    } catch (err) {
+        log.warn('GitHub user fetch failed for id %s: %s', userId, err);
+        return null;
+    }
+}
+
+// ============================================================================
+// Utilities
+// ============================================================================
+
+function timeAgo(unixSeconds: number): string {
+    const now = Math.floor(Date.now() / 1000);
+    const diff = now - unixSeconds;
+    if (diff < 0) return 'just now';
+    if (diff < 60) return `${diff}s ago`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
+    if (diff < 2592000) return `${Math.floor(diff / 604800)}w ago`;
+    return `${Math.floor(diff / 2592000)}mo ago`;
+}
