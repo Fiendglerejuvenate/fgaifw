@@ -1,6 +1,6 @@
 # 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
 # ── Build stage ────────────────────────────────────────────────────────────────
-FROM node:25-alpine AS build
+FROM node:26-alpine AS build
 
 WORKDIR /app
 
@@ -12,7 +12,7 @@ COPY src/ src/
 RUN npm run build
 
 # ── Production stage ──────────────────────────────────────────────────────────
-FROM node:25-alpine
+FROM node:26-alpine
 
 LABEL org.opencontainers.image.title="PumpFun Channel Feed Bot"
 LABEL org.opencontainers.image.description="Read-only Telegram channel feed for PumpFun activity"
